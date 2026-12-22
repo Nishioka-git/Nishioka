@@ -17,6 +17,7 @@
 #include "ns3/socket.h"
 #include "ns3/uinteger.h"
 
+#include <algorithm>
 #include <iomanip>
 #include <iostream>
 
@@ -1302,7 +1303,20 @@ Rpl::InvalidateRoutesOnInterface(uint32_t interface)
     NS_LOG_FUNCTION(this << interface);
     for (auto& e : m_instances)
     {
-        e.second->routingTable.DeleteByInterface(interface);
+        RplInstance& inst = *e.second;
+        inst.routingTable.DeleteByInterface(interface);
+        // Neighbors on a down interface are unreachable and leave the parent set.
+        auto& candidates = inst.parentCandidates;
+        candidates.erase(std::remove_if(candidates.begin(),
+                                        candidates.end(),
+                                        [interface](const RplParentCandidate& c) {
+                                            return c.interface == interface;
+                                        }),
+                         candidates.end());
+        if (inst.joined && !inst.isRoot)
+        {
+            MaybeUpdatePreferredParent(inst);
+        }
     }
 }
 
@@ -1316,6 +1330,11 @@ Rpl::ProcessDio(RplInstance& inst,
 {
     if (inst.joined && dio.GetDodagId() != inst.dodagId)
     {
+        // \RFC{6550} Sec. 8.2.2.3: a node joins only one DODAG per RPL Instance.
+        std::cout << Simulator::Now().As(Time::S) << " [RPL DIO Ignore] node="
+                  << GetObject<Node>()->GetId() << " inst=" << int(inst.instanceId)
+                  << " src=" << src << " DODAGID=" << dio.GetDodagId()
+                  << " member-of=" << inst.dodagId << "\n";
         return;
     }
 
@@ -1402,6 +1421,16 @@ Rpl::UpdateParentCandidate(RplInstance& inst,
     candidate.dtsn = dio.GetDtsn();
 
     const std::size_t idx = FindParentCandidateIndex(inst, parent);
+    if (candidate.rank == RplObjectiveFunction::INFINITE_RANK)
+    {
+        // \RFC{6550} Sec. 8.2.2.5: a node advertising INFINITE_RANK has detached and MUST NOT
+        // remain in the parent set.
+        if (idx != RplObjectiveFunction::NPOS)
+        {
+            inst.parentCandidates.erase(inst.parentCandidates.begin() + idx);
+        }
+        return;
+    }
     if (idx == RplObjectiveFunction::NPOS)
     {
         inst.parentCandidates.push_back(candidate);
@@ -1475,16 +1504,25 @@ Rpl::NoteAdvertisedRank(RplInstance& inst)
 void
 Rpl::MaybeUpdatePreferredParent(RplInstance& inst)
 {
-    if (!inst.objectiveFunction || inst.parentCandidates.empty())
+    if (!inst.objectiveFunction || inst.isRoot)
     {
         return;
     }
-    const std::size_t current = FindParentCandidateIndex(inst, inst.preferredParent);
-    const RplParentSelectionContext ctx = MakeParentSelectionContext(inst, current);
-    const std::size_t selected =
-        inst.objectiveFunction->SelectPreferredParent(inst.parentCandidates, ctx);
+    std::size_t selected = RplObjectiveFunction::NPOS;
+    if (!inst.parentCandidates.empty())
+    {
+        const std::size_t current = FindParentCandidateIndex(inst, inst.preferredParent);
+        const RplParentSelectionContext ctx = MakeParentSelectionContext(inst, current);
+        selected = inst.objectiveFunction->SelectPreferredParent(inst.parentCandidates, ctx);
+    }
     if (selected == RplObjectiveFunction::NPOS)
     {
+        // \RFC{6552} Sec. 4.2.1 rule 1: the current parent MUST NOT be kept once it violates
+        // \RFC{6550} Sec. 8 and no other candidate is acceptable.
+        if (inst.joined)
+        {
+            DetachFromDodag(inst);
+        }
         return;
     }
     const RplParentCandidate& candidate = inst.parentCandidates[selected];
@@ -1509,8 +1547,10 @@ Rpl::AcceptParent(RplInstance& inst, const RplParentCandidate& candidate)
     EnsureObjectiveFunction(inst);
     const bool firstJoin = !inst.joined;
     const bool parentChanged = inst.preferredParent != candidate.address;
-    const bool versionChanged = inst.joined && (inst.versionNumber != candidate.versionNumber ||
-                                                inst.dodagId != candidate.dodagId);
+    // inst.dodagId / versionNumber still hold the previous Version after a detach, so rejoining
+    // that same Version keeps L (\RFC{6550} Sec. 8.2.2.4).
+    const bool versionChanged = inst.versionNumber != candidate.versionNumber ||
+                                inst.dodagId != candidate.dodagId;
     inst.joined = true;
     inst.dodagId = candidate.dodagId;
     inst.preferredParent = candidate.address;
@@ -1522,7 +1562,7 @@ Rpl::AcceptParent(RplInstance& inst, const RplParentCandidate& candidate)
     inst.dodagPreference = candidate.dodagPreference;
     inst.dtsn = candidate.dtsn;
     inst.routingTable.SetDodagId(inst.dodagId);
-    if (firstJoin || versionChanged)
+    if (versionChanged)
     {
         // New Version / DODAG: L is reset; first advertisement will set L (\RFC{6550} Sec. 8.2.2.4).
         inst.lowestAdvertisedRank = RplObjectiveFunction::INFINITE_RANK;
@@ -1552,6 +1592,36 @@ Rpl::AcceptParent(RplInstance& inst, const RplParentCandidate& candidate)
         inst.trickle.InconsistentEvent();
     }
     ScheduleDao(inst);
+}
+
+void
+Rpl::DetachFromDodag(RplInstance& inst)
+{
+    // Poison the sub-DODAG with one INFINITE_RANK DIO, then leave the DODAG
+    // (\RFC{6550} Sec. 8.2.2.5 / 8.2.2.6).  DODAGID, Version, and L are kept so that
+    // rejoining the same Version still honors L + DAGMaxRankIncrease.
+    std::cout << Simulator::Now().As(Time::S) << " [RPL Detach] node=" << GetObject<Node>()->GetId()
+              << " inst=" << int(inst.instanceId) << " formerParent=" << inst.preferredParent
+              << " DODAGID=" << inst.dodagId << " reason=no acceptable parent\n";
+    inst.rank = RplObjectiveFunction::INFINITE_RANK;
+    SendDio(inst.instanceId);
+
+    inst.joined = false;
+    inst.preferredParent = Ipv6Address::GetZero();
+    inst.parentInterface = 0;
+    inst.parentRank = RplObjectiveFunction::INFINITE_RANK;
+    inst.backupParent = Ipv6Address::GetZero();
+    inst.backupInterface = 0;
+    inst.backupRank = RplObjectiveFunction::INFINITE_RANK;
+    inst.routingTable.Delete(Ipv6Address("::"), Ipv6Prefix::GetZero());
+    inst.daoTimerEvent.Cancel();
+    StopTrickle(inst);
+
+    if (inst.instanceId == m_rplInstanceId)
+    {
+        m_disAttempts = 0;
+        ScheduleNextDis();
+    }
 }
 
 void

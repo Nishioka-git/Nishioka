@@ -150,6 +150,8 @@ class Rpl : public Ipv6RoutingProtocol
     std::size_t FindParentCandidateIndex(const RplInstance& inst, Ipv6Address parent) const;
     void MaybeUpdatePreferredParent(RplInstance& inst);
     void AcceptParent(RplInstance& inst, const RplParentCandidate& candidate);
+    /** Poison and leave the current DODAG when no acceptable parent remains. */
+    void DetachFromDodag(RplInstance& inst);
     RplParentSelectionContext MakeParentSelectionContext(const RplInstance& inst,
                                                          std::size_t currentPreferredIndex) const;
     void UpdateBackupParent(RplInstance& inst, std::size_t preferredIndex);

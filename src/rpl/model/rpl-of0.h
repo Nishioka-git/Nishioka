@@ -45,6 +45,7 @@ class RplOf0 : public RplObjectiveFunction
 
   private:
     uint8_t StepOfRank() const;
+    uint8_t StretchOfRank(uint8_t sp) const;
     bool IsAcceptableParent(const RplParentCandidate& candidate,
                             const RplParentSelectionContext& ctx,
                             uint16_t* resultingRank) const;

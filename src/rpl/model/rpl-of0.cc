@@ -70,6 +70,14 @@ RplOf0::StepOfRank() const
     return m_stepOfRank;
 }
 
+uint8_t
+RplOf0::StretchOfRank(uint8_t sp) const
+{
+    // \RFC{6552} Sec. 4.1: the stretched step_of_rank (Sp + Sr) MUST stay in [1,9].
+    const uint8_t sr = std::min(m_stretchOfRank, MAXIMUM_RANK_STRETCH);
+    return std::min<uint8_t>(sr, MAXIMUM_STEP_OF_RANK - sp);
+}
+
 uint16_t
 RplOf0::CalculateRank(uint16_t parentRank, uint16_t minHopRankIncrease) const
 {
@@ -79,7 +87,7 @@ RplOf0::CalculateRank(uint16_t parentRank, uint16_t minHopRankIncrease) const
     }
     // \RFC{6552}: rank_increase = (Rf * Sp + Sr) * MinHopRankIncrease
     const uint8_t sp = StepOfRank();
-    const uint8_t sr = std::min(m_stretchOfRank, MAXIMUM_RANK_STRETCH);
+    const uint8_t sr = StretchOfRank(sp);
     const uint32_t weighted =
         static_cast<uint32_t>(m_rankFactor) * sp + static_cast<uint32_t>(sr);
     const uint32_t increase = weighted * static_cast<uint32_t>(minHopRankIncrease);
@@ -131,8 +139,9 @@ RplOf0::IsAcceptableParent(const RplParentCandidate& candidate,
         return false;
     }
 
-    // Same DODAG Version: MUST NOT advertise above L + DAGMaxRankIncrease.
-    if (ctx.joined && !ctx.currentDodagId.IsAny() && candidate.dodagId == ctx.currentDodagId &&
+    // Same DODAG Version: MUST NOT advertise above L + DAGMaxRankIncrease.  This also holds
+    // after detaching and rejoining a Version this node was a member of (\RFC{6550} Sec. 8.2.2.4).
+    if (!ctx.currentDodagId.IsAny() && candidate.dodagId == ctx.currentDodagId &&
         VersionEqual(candidate.versionNumber, ctx.currentVersion) && ctx.maxRankIncrease != 0 &&
         ctx.lowestAdvertisedRank != INFINITE_RANK)
     {
